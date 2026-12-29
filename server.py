@@ -1,6 +1,6 @@
-# server.py — Neon Remote Server v3 (long-poll, on-demand streams, multi-PC)
+# server.py — Neon Remote Server v3.2 (long-poll, rate-limit, IP display)
 import os, sys, json, time, secrets, hmac, base64, hashlib, io, zipfile
-import threading, datetime, shutil
+import threading, datetime
 from functools import wraps
 from flask import (Flask, request, jsonify, session, redirect, url_for,
                    flash, get_flashed_messages, Response, send_file,
@@ -11,7 +11,8 @@ ADMIN_PASS = os.environ.get("ADMIN_PASS", "tt12")
 SECRET_KEY = os.environ.get("FLASK_SECRET") or secrets.token_hex(32)
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", 10000))
-DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+DATA_DIR = os.environ.get("DATA_DIR",
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 UPDATES_DIR = os.path.join(DATA_DIR, "updates")
 CLIENT_EXE = os.path.join(UPDATES_DIR, "client_update.exe")
 VERSION_FILE = os.path.join(UPDATES_DIR, "version.txt")
@@ -185,24 +186,52 @@ def generate_totp(secret_b32):
     t = int(time.time() // 30)
     h = hmac.new(secret, t.to_bytes(8, "big"), hashlib.sha1).digest()
     o = h[19] & 15
-    code = (int.from_bytes(h[o:o+4], "big") & 0x7fffffff) % 1000000
+    code = (int.from_bytes(h[o:o + 4], "big") & 0x7fffffff) % 1000000
     return str(code).zfill(6)
 
 
 load_users()
 
+# ============ RATE LIMIT ============
+LOGIN_ATTEMPTS = {}
+LOGIN_WINDOW = 300
+LOGIN_MAX = 10
+
+
+def _login_rate_ok():
+    ip = request.remote_addr or "unknown"
+    now = time.time()
+    attempts = LOGIN_ATTEMPTS.setdefault(ip, [])
+    attempts[:] = [t for t in attempts if now - t < LOGIN_WINDOW]
+    return len(attempts) < LOGIN_MAX
+
+
+def _login_record_attempt():
+    ip = request.remote_addr or "unknown"
+    LOGIN_ATTEMPTS.setdefault(ip, []).append(time.time())
+
+
+def _login_clear():
+    LOGIN_ATTEMPTS.pop(request.remote_addr or "unknown", None)
+
 # ============ LOGIN ============
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
+        if not _login_rate_ok():
+            flash("Забагато спроб. Зачекай 5 хвилин.")
+            return render_template_string(LOGIN_HTML), 429
         u = request.form.get("username", "")
         p = request.form.get("password", "")
         users = load_users()
         user = users.get(u)
         if not user or user.get("password") != p:
-            add_notification([ADMIN_USER], "Failed login", f"Wrong pass for '{u}'")
+            _login_record_attempt()
+            add_notification([ADMIN_USER], "Failed login",
+                             f"Wrong pass for '{u}'")
             flash("Невірні облікові дані")
             return render_template_string(LOGIN_HTML)
+        _login_clear()
         if user.get("2fa_enabled") and u != ADMIN_USER:
             code = generate_totp(user.get("2fa_secret", ""))
             session["pending_user"] = u
@@ -236,20 +265,25 @@ def client_register():
     if not cid or not isinstance(cid, str) or not (4 <= len(cid) <= 64):
         return jsonify({"ok": False, "error": "invalid_client_id"}), 400
     tok = secrets.token_hex(32)
+    stats = d.get("stats") or {}
     with LOCK:
         old = CLIENTS.get(cid, {})
         CLIENTS[cid] = {
-            "client_id": cid, "name": d.get("name") or cid,
+            "client_id": cid,
+            "name": d.get("name") or cid,
             "mode": d.get("mode", "limited"),
             "os": d.get("os", "unknown"),
             "os_version": d.get("os_version", ""),
             "hostname": d.get("hostname", ""),
             "client_version": d.get("client_version", ""),
             "capabilities": d.get("capabilities", []),
-            "token": tok, "last_seen": time.time(),
+            "token": tok,
+            "last_seen": time.time(),
             "registered_at": old.get("registered_at", time.time()),
-            "stats": d.get("stats") or {},
+            "stats": stats,
             "active_window": d.get("active_window", ""),
+            "local_ip": stats.get("local_ip", ""),
+            "remote_ip": request.remote_addr or "",
         }
         COMMANDS.setdefault(cid, {"pending": [], "inflight": []})
         RESULTS.setdefault(cid, {})
@@ -269,8 +303,10 @@ def client_wait():
         CLIENTS[cid]["last_seen"] = time.time()
         if "stats" in d:
             CLIENTS[cid]["stats"] = d["stats"]
+            CLIENTS[cid]["local_ip"] = (d["stats"] or {}).get("local_ip", "")
         if "active_window" in d:
             CLIENTS[cid]["active_window"] = d["active_window"]
+        CLIENTS[cid]["remote_ip"] = request.remote_addr or ""
         q = COMMANDS[cid]
         t = time.time()
         for c in list(q["inflight"]):
@@ -527,9 +563,9 @@ def api_help():
             "GET  /api/client/<cid>",
             "POST /api/client/<cid>/command {type, args}",
             "GET  /api/client/<cid>/result/<cmd_id>",
-            "POST /api/client/<cid>/screen/start  (long-polls clients, wakes immediately)",
+            "POST /api/client/<cid>/screen/start",
             "POST /api/client/<cid>/screen/stop",
-            "GET  /api/client/<cid>/screen/latest (keeps stream alive)",
+            "GET  /api/client/<cid>/screen/latest",
             "POST /api/client/<cid>/camera/start",
             "POST /api/client/<cid>/camera/stop",
             "GET  /api/client/<cid>/camera/latest",
@@ -787,7 +823,7 @@ border:1px solid var(--border);background:transparent;color:var(--neon)}
 .pc-bar{position:fixed;top:0;left:0;width:100%;height:44px;
 background:#0a0a15;border-bottom:1px solid var(--border);
 display:flex;align-items:center;padding:0 14px;gap:12px;z-index:80}
-.pc-bar select{min-width:280px;padding:6px 10px}
+.pc-bar select{min-width:320px;padding:6px 10px}
 """
 
 LOGIN_HTML = r"""<!doctype html><title>Login — Neon Remote</title>
@@ -830,7 +866,7 @@ INDEX_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
 <div class="sidebar" id="sidebar">
   <div class="nav">
     <a href="/">🏠 Dashboard</a>
-    <a href="/files" onclick="navTo('files')">📁 Files</a>
+    <a href="/files">📁 Files</a>
     <a href="/camera">📷 Camera</a>
     <a href="/processes">⚙ Процеси</a>
     <a href="/remote">🎮 Remote</a>
@@ -885,12 +921,10 @@ background:#000;padding:8px;border-radius:6px;min-height:40px"></pre>
   </div>
   <div class="right">
     <div class="card">
-      <div class="stat-header">OS <span id="osVal">—</span></div>
-    </div>
-    <div class="card">
       <div class="stat-header">CPU <span id="cpuVal">0%</span></div>
       <div class="bar"><div id="cpuBar"></div></div>
       <canvas id="cpuChart" width="320" height="60"></canvas>
+      <div class="small" style="margin-top:6px">OS: <span id="osVal">—</span></div>
     </div>
     <div class="card">
       <div class="stat-header">RAM <span id="ramVal">0%</span></div>
@@ -900,6 +934,10 @@ background:#000;padding:8px;border-radius:6px;min-height:40px"></pre>
     <div class="card">
       <div class="stat-header">Active window</div>
       <div id="activeWin" class="small">—</div>
+    </div>
+    <div class="card">
+      <div class="stat-header">IP</div>
+      <div id="ipVal" class="small">—</div>
     </div>
   </div>
 </div>
@@ -950,14 +988,17 @@ async function refreshClients(){
   d.clients.forEach(c => {
     const o = document.createElement("option");
     o.value = c.client_id;
-    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name + " (" + c.os + ", " + c.mode + ")";
+    const ip = c.local_ip || c.remote_ip || "?";
+    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name + " [" + ip + "] (" + c.os + ", " + c.mode + ")";
     if (c.client_id === curPC) o.selected = true;
     sel.appendChild(o);
   });
   const chosen = d.clients.find(x => x.client_id === curPC);
   const info = $("pcInfo");
   if (chosen) {
-    info.textContent = chosen.name + " · " + chosen.os + " · " + chosen.mode + " · v" + (chosen.client_version || "?");
+    const ip = chosen.local_ip || chosen.remote_ip || "?";
+    info.textContent = chosen.name + " [" + ip + "] · " + chosen.os + " · "
+      + chosen.mode + " · v" + (chosen.client_version || "?");
     $("pcState").textContent = chosen.online ? "🟢 online" : "⚫ offline";
   } else info.textContent = "";
 }
@@ -977,7 +1018,7 @@ async function startScreen(){
   await api("/api/client/" + curPC + "/screen/start", {method:"POST"});
   screenOn = true;
   if (screenTimer) clearInterval(screenTimer);
-  screenTimer = setInterval(refreshScreen, 350);
+  screenTimer = setInterval(refreshScreen, 100);
   refreshScreen();
 }
 
@@ -1103,6 +1144,9 @@ async function pollStats(){
   $("ramBar").style.width = (s.ram || 0) + "%";
   $("osVal").textContent = (d.client.os || "") + " " + (d.client.os_version || "");
   $("activeWin").textContent = d.client.active_window || "—";
+  const lip = d.client.local_ip || "?";
+  const rip = d.client.remote_ip || "?";
+  $("ipVal").textContent = "local: " + lip + " · remote: " + rip;
   cpuData.push(s.cpu || 0); cpuData.shift();
   ramData.push(s.ram || 0); ramData.shift();
   draw(cpuCtx, cpuData); draw(ramCtx, ramData);
@@ -1336,7 +1380,8 @@ async function uploadFiles(){
   (d.clients || []).forEach(c => {
     const o = document.createElement("option");
     o.value = c.client_id;
-    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name;
+    const ip = c.local_ip || c.remote_ip || "?";
+    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name + " [" + ip + "]";
     if (c.client_id === curPC) o.selected = true;
     sel.appendChild(o);
   });
@@ -1419,7 +1464,8 @@ window.addEventListener("beforeunload", () => {
   (d.clients || []).forEach(c => {
     const o = document.createElement("option");
     o.value = c.client_id;
-    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name;
+    const ip = c.local_ip || c.remote_ip || "?";
+    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name + " [" + ip + "]";
     if (c.client_id === curPC) o.selected = true;
     sel.appendChild(o);
   });
@@ -1498,7 +1544,8 @@ function switchPC(cid){
   (d.clients || []).forEach(c => {
     const o = document.createElement("option");
     o.value = c.client_id;
-    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name;
+    const ip = c.local_ip || c.remote_ip || "?";
+    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name + " [" + ip + "]";
     if (c.client_id === curPC) o.selected = true;
     sel.appendChild(o);
   });
@@ -1582,7 +1629,8 @@ function switchPC(cid){
   (d.clients || []).forEach(c => {
     const o = document.createElement("option");
     o.value = c.client_id;
-    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name;
+    const ip = c.local_ip || c.remote_ip || "?";
+    o.textContent = (c.online ? "🟢 " : "⚫ ") + c.name + " [" + ip + "]";
     if (c.client_id === curPC) o.selected = true;
     sel.appendChild(o);
   });
@@ -1617,7 +1665,6 @@ async function api(p, opt){
 async function send(type, args){
   return api("/api/client/"+curPC+"/command",{method:"POST",body:{type,args}});
 }
-let imgReady = false;
 function refresh(){
   if (!curPC) return;
   $("fsImg").src = "/api/client/"+curPC+"/screen/latest?t="+Date.now();
@@ -1668,7 +1715,7 @@ window.addEventListener("beforeunload", () => {
   if (!curPC) { $("fsState").textContent = "no PC selected"; return; }
   await api("/api/client/"+curPC+"/screen/start", {method:"POST"});
   refresh();
-  setInterval(refresh, 300);
+  setInterval(refresh, 100);
 })();
 </script></body></html>"""
 
